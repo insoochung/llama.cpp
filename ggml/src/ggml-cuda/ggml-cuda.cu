@@ -2344,6 +2344,18 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     return use_mul_mat_vec_f;
 }
 
+// Benchmark toggle: `GGML_Q4K_LUT_KERNEL=0` forces Q4_K_LUT tensors through
+// the dequant→cuBLAS fallback so we can measure the LUT vec_dot kernel against
+// the dequant oracle on the same weights. Default (unset or any non-zero
+// value) keeps the LUT kernel enabled.
+static bool ggml_cuda_q4k_lut_use_kernel() {
+    static const bool cached = [] {
+        const char * e = std::getenv("GGML_Q4K_LUT_KERNEL");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return cached;
+}
+
 static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -2355,6 +2367,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
+
+    if (src0->type == GGML_TYPE_Q4_K_LUT && !ggml_cuda_q4k_lut_use_kernel()) {
+        use_mul_mat_vec_q = false;
+    }
 
     // fusion is not universally faster on Pascal
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -2400,6 +2416,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
     bool use_mul_mat_q     = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+
+    // Benchmark toggle: force Q4_K_LUT through dequant→cuBLAS oracle when
+    // GGML_Q4K_LUT_KERNEL=0, so perf runs can attribute speedup to the LUT kernel.
+    if (src0->type == GGML_TYPE_Q4_K_LUT && !ggml_cuda_q4k_lut_use_kernel()) {
+        use_mul_mat_vec_q = false;
+        use_mul_mat_q     = false;
+    }
 
     bool any_gpus_with_slow_fp16 = false;
 
@@ -2481,9 +2504,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+    const bool q4k_lut_force_dequant = (src0->type == GGML_TYPE_Q4_K_LUT) && !ggml_cuda_q4k_lut_use_kernel();
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-        if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
+        if (ne2 <= MMVQ_MAX_BATCH_SIZE && !q4k_lut_force_dequant) {
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
@@ -2498,7 +2522,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+        if (!q4k_lut_force_dequant && ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
             return;
         }
@@ -4881,6 +4905,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q2_K:
                     case GGML_TYPE_Q3_K:
                     case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q4_K_LUT:
                     case GGML_TYPE_Q5_K:
                     case GGML_TYPE_Q6_K:
                     case GGML_TYPE_Q8_K:

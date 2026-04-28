@@ -327,6 +327,24 @@ typedef struct {
 } block_q4_K;
 static_assert(sizeof(block_q4_K) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_K/2, "wrong q4_K block size/padding");
 
+// Q4_K_LUT — BCQ bit-planar sibling of Q4_K. Same 144 B block size (zero bpw
+// inflation); `qs` is reshaped into 4 bit-planes, LSB-first:
+//   qs_planes[p*32 .. (p+1)*32) holds bit p of each of the 256 q values,
+//   packed 8 weights per byte (bit j of byte i = plane bit of q[i*8 + j]).
+// All other fields (d, dmin, scales) unchanged.
+typedef struct {
+    GGML_EXTENSION union {
+        struct {
+            ggml_half d;    // super-block scale for quantized scales
+            ggml_half dmin; // super-block scale for quantized mins
+        } GGML_COMMON_AGGR_S;
+        ggml_half2 dm;
+    } GGML_COMMON_AGGR_U;
+    uint8_t scales[K_SCALE_SIZE]; // unchanged 6-bit packing (see get_scale_min_k4)
+    uint8_t qs_planes[QK_K/2];    // 4 bit-planes × 32 B, LSB-first
+} block_q4_K_LUT;
+static_assert(sizeof(block_q4_K_LUT) == sizeof(block_q4_K), "q4_K_LUT must match q4_K block size");
+
 // 5-bit quantization
 // 8 blocks of 32 elements each
 // weight is represented as x = a * q + b

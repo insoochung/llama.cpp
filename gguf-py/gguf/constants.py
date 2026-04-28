@@ -4006,6 +4006,7 @@ class GGMLQuantizationType(IntEnum):
     MXFP4   = 39
     NVFP4   = 40
     Q1_0    = 41
+    Q4_K_LUT = 42
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -4177,6 +4178,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.MXFP4:   (32, 1 + 16),
     GGMLQuantizationType.NVFP4:   (64, 4 + 32),
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
+    GGMLQuantizationType.Q4_K_LUT: (256, 2 + 2 + QK_K // 2 + 12),  # same bytes as Q4_K (bit-planar reshape)
 }
 
 

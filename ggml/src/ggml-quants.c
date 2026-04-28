@@ -1488,6 +1488,35 @@ void dequantize_row_q4_K(const block_q4_K * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+void dequantize_row_q4_K_lut(const block_q4_K_LUT * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int nb = k / QK_K;
+
+    for (int i = 0; i < nb; i++) {
+        const uint8_t * P = x[i].qs_planes;
+
+        const float d   = GGML_FP16_TO_FP32(x[i].d);
+        const float min = GGML_FP16_TO_FP32(x[i].dmin);
+
+        uint8_t sc, m;
+        for (int sb = 0; sb < QK_K/32; ++sb) {
+            get_scale_min_k4(sb, x[i].scales, &sc, &m);
+            const float d_sub = d * sc;
+            const float m_sub = min * m;
+            for (int l = 0; l < 32; ++l) {
+                const int byte = sb*4 + (l >> 3);
+                const int bit  = l & 7;
+                const uint8_t b0 = (P[0*32 + byte] >> bit) & 1;
+                const uint8_t b1 = (P[1*32 + byte] >> bit) & 1;
+                const uint8_t b2 = (P[2*32 + byte] >> bit) & 1;
+                const uint8_t b3 = (P[3*32 + byte] >> bit) & 1;
+                const uint8_t q  = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
+                *y++ = d_sub * (float)q - m_sub;
+            }
+        }
+    }
+}
+
 static void quantize_row_q4_K_impl(const float * GGML_RESTRICT x, block_q4_K * GGML_RESTRICT y, int64_t n_per_row, const float * quant_weights) {
     assert(n_per_row % QK_K == 0);
     const int64_t nb = n_per_row / QK_K;

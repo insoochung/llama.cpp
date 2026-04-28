@@ -522,6 +522,35 @@ class Q4_K(__Quant, qtype=GGMLQuantizationType.Q4_K):
         return (d * qs - dm).reshape((n_blocks, QK_K))
 
 
+class Q4_K_LUT(__Quant, qtype=GGMLQuantizationType.Q4_K_LUT):
+    K_SCALE_SIZE = 12
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, rest = np.hsplit(blocks, [2])
+        dmin, rest = np.hsplit(rest, [2])
+        scales, qs_planes = np.hsplit(rest, [cls.K_SCALE_SIZE])
+
+        d = d.view(np.float16).astype(np.float32)
+        dmin = dmin.view(np.float16).astype(np.float32)
+
+        sc, m = Q4_K.get_scale_min(scales)
+        d = (d * sc.astype(np.float32)).reshape((n_blocks, -1, 1))
+        dm = (dmin * m.astype(np.float32)).reshape((n_blocks, -1, 1))
+
+        # qs_planes: (nb, 128) = (nb, 4 planes, 32 bytes). Bit j of byte b of plane p = bit p of weight [b*8+j].
+        planes = qs_planes.reshape((n_blocks, 4, 32))
+        bits = np.unpackbits(planes, axis=-1, bitorder='little').reshape((n_blocks, 4, 256))
+        q = np.zeros((n_blocks, 256), dtype=np.uint8)
+        for p in range(4):
+            q |= (bits[:, p, :] << p)
+        qs = q.reshape((n_blocks, 8, 32)).astype(np.float32)
+
+        return (d * qs - dm).reshape((n_blocks, QK_K))
+
+
 class Q5_K(__Quant, qtype=GGMLQuantizationType.Q5_K):
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:

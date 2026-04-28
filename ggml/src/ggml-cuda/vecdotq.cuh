@@ -907,6 +907,94 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
 }
 
+// Q4_K_LUT: bit-planar sibling of Q4_K. Same 144 B block size, same scales/dm,
+// same (kbx, iqs) call convention. The only layout change is in `qs`: instead
+// of nibble-packed bytes, the 256 q values are stored as 4 little-endian bit
+// planes (32 B each). This kernel reconstructs the two 32-bit nibble-packed
+// ints v[0], v[1] that Q4_K's vec_dot would have read, then delegates to the
+// shared q4_K dp4a impl. Naive reference kernel; a full Psumbook activation
+// LUT is a follow-up optimization.
+#define VDR_Q4_K_LUT_Q8_1_MMVQ VDR_Q4_K_Q8_1_MMVQ
+
+static __device__ __forceinline__ float vec_dot_q4_K_lut_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q4_K_LUT * bq4_K_lut = (const block_q4_K_LUT *) vbq + kbx;
+    const uint8_t * __restrict__ P = bq4_K_lut->qs_planes;
+
+    // Mirror q4_K's iqs→offset math so we land on the same 16 weights per call.
+    const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2)); // 0, 2, 4, 6
+    const int c          = (iqs/2) % 4;                    // 0..3
+    const int sa         = bq8_offset;      // first  sub-block (weights 0..31 of pair)
+    const int sb_        = bq8_offset + 1;  // second sub-block (weights 32..63 of pair)
+
+    // q4_K v[0] would span qs[B0..B0+4) = sub-block lo/hi nibbles at positions
+    // [4c..4c+4). In the bit-planar layout those positions all live in plane
+    // byte (sb*4 + c/2) at bits [4*(c%2) .. 4*(c%2)+4).
+    const int byte_x0 = c >> 1;         // 0 or 1
+    const int byte_x1 = byte_x0 + 2;    // v[1] covers positions [4c+16..4c+20)
+    const int bit_base = 4 * (c & 1);   // 0 or 4
+
+    int v[2];
+    #pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const int bx = (w == 0) ? byte_x0 : byte_x1;
+        const uint8_t pa0 = P[0*32 + sa *4 + bx];
+        const uint8_t pa1 = P[1*32 + sa *4 + bx];
+        const uint8_t pa2 = P[2*32 + sa *4 + bx];
+        const uint8_t pa3 = P[3*32 + sa *4 + bx];
+        const uint8_t pb0 = P[0*32 + sb_*4 + bx];
+        const uint8_t pb1 = P[1*32 + sb_*4 + bx];
+        const uint8_t pb2 = P[2*32 + sb_*4 + bx];
+        const uint8_t pb3 = P[3*32 + sb_*4 + bx];
+        uint32_t out = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int bit = bit_base + i;
+            const uint32_t qa =
+                  ((pa0 >> bit) & 1u)
+                | (((pa1 >> bit) & 1u) << 1)
+                | (((pa2 >> bit) & 1u) << 2)
+                | (((pa3 >> bit) & 1u) << 3);
+            const uint32_t qb =
+                  ((pb0 >> bit) & 1u)
+                | (((pb1 >> bit) & 1u) << 1)
+                | (((pb2 >> bit) & 1u) << 2)
+                | (((pb3 >> bit) & 1u) << 3);
+            out |= (qa | (qb << 4)) << (8*i);
+        }
+        v[w] = (int) out;
+    }
+
+    // From here on, scales/mins/u/d8 follow q4_K byte-for-byte.
+    int   u[2*QR4_K];
+    float d8[QR4_K];
+
+    const uint16_t * scales = (const uint16_t *) bq4_K_lut->scales;
+    uint16_t aux[2];
+    const int j = bq8_offset/2;
+    if (j < 2) {
+        aux[0] = scales[j+0] & 0x3f3f;
+        aux[1] = scales[j+2] & 0x3f3f;
+    } else {
+        aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
+        aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j-0] & 0xc0c0) >> 2);
+    }
+    const uint8_t * sc = (const uint8_t *)aux;
+    const uint8_t * m  = sc + 2;
+
+    for (int i = 0; i < QR4_K; ++i) {
+        const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
+        d8[i] = __low2float(bq8i->ds);
+
+        const int * q8 = (const int *) bq8i->qs + ((iqs/2)%4);
+        u[2*i+0] = q8[0];
+        u[2*i+1] = q8[4];
+    }
+
+    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K_lut->dm, d8);
+}
+
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 

@@ -232,6 +232,64 @@ static __global__ void dequantize_block_q4_K(const void * __restrict__ vx, dst_t
 }
 
 template<typename dst_t>
+static __global__ void dequantize_block_q4_K_lut(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const block_q4_K_LUT * x = (const block_q4_K_LUT *) vx;
+
+    const int64_t i = blockIdx.x;
+
+    // same thread layout as dequantize_block_q4_K (32 threads, each emits 4+4 outputs)
+    const int64_t tid = threadIdx.x;
+    const int64_t il  = tid/8;
+    const int64_t ir  = tid%8;
+    const int64_t is  = 2*il;
+    const int64_t n   = 4;
+
+    dst_t * y = yy + i*QK_K + 64*il + n*ir;
+
+    const float dall = __low2half (x[i].dm);
+    const float dmin = __high2half(x[i].dm);
+
+    const uint8_t * __restrict__ P = x[i].qs_planes;
+    const int byte_x   = (int)(ir >> 1);        // byte within sub-block's 4 bytes
+    const int bit_base = 4 * (int)(ir & 1);     // 0 or 4
+
+    const int sa_byte = (int)(2*il)     * 4 + byte_x;
+    const int sb_byte = (int)(2*il + 1) * 4 + byte_x;
+
+    const uint8_t pa0 = P[0*32 + sa_byte];
+    const uint8_t pa1 = P[1*32 + sa_byte];
+    const uint8_t pa2 = P[2*32 + sa_byte];
+    const uint8_t pa3 = P[3*32 + sa_byte];
+    const uint8_t pb0 = P[0*32 + sb_byte];
+    const uint8_t pb1 = P[1*32 + sb_byte];
+    const uint8_t pb2 = P[2*32 + sb_byte];
+    const uint8_t pb3 = P[3*32 + sb_byte];
+
+    uint8_t sc, m;
+    get_scale_min_k4(is + 0, x[i].scales, sc, m);
+    const float d1 = dall * sc; const float m1 = dmin * m;
+    get_scale_min_k4(is + 1, x[i].scales, sc, m);
+    const float d2 = dall * sc; const float m2 = dmin * m;
+
+    #pragma unroll
+    for (int l = 0; l < n; ++l) {
+        const int bit = bit_base + l;
+        const uint8_t qa =
+              ((pa0 >> bit) & 1)
+            | (((pa1 >> bit) & 1) << 1)
+            | (((pa2 >> bit) & 1) << 2)
+            | (((pa3 >> bit) & 1) << 3);
+        const uint8_t qb =
+              ((pb0 >> bit) & 1)
+            | (((pb1 >> bit) & 1) << 1)
+            | (((pb2 >> bit) & 1) << 2)
+            | (((pb3 >> bit) & 1) << 3);
+        y[l +  0] = d1 * qa - m1;
+        y[l + 32] = d2 * qb - m2;
+    }
+}
+
+template<typename dst_t>
 static __global__ void dequantize_block_q5_K(const void * __restrict__ vx, dst_t * __restrict__ yy) {
     const block_q5_K * x = (const block_q5_K *) vx;
 
@@ -546,6 +604,12 @@ static void dequantize_row_q4_K_cuda(const void * vx, dst_t * y, const int64_t k
 }
 
 template<typename dst_t>
+static void dequantize_row_q4_K_lut_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = k / QK_K;
+    dequantize_block_q4_K_lut<<<nb, 32, 0, stream>>>(vx, y);
+}
+
+template<typename dst_t>
 static void dequantize_row_q5_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
     dequantize_block_q5_K<<<nb, 64, 0, stream>>>(vx, y);
@@ -732,6 +796,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_q3_K_cuda;
         case GGML_TYPE_Q4_K:
             return dequantize_row_q4_K_cuda;
+        case GGML_TYPE_Q4_K_LUT:
+            return dequantize_row_q4_K_lut_cuda;
         case GGML_TYPE_Q5_K:
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:
@@ -787,6 +853,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_q3_K_cuda;
         case GGML_TYPE_Q4_K:
             return dequantize_row_q4_K_cuda;
+        case GGML_TYPE_Q4_K_LUT:
+            return dequantize_row_q4_K_lut_cuda;
         case GGML_TYPE_Q5_K:
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:
